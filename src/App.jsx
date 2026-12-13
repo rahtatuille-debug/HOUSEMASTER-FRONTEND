@@ -9,6 +9,8 @@ import Guide from './panels/Guide.jsx'
 import TeacherHome from './panels/TeacherHome.jsx'
 import Tour from './panels/Tour.jsx'
 import { api, countOf } from './api.js'
+import { onTokenLink, readRoute, showRoute } from './route.js'
+import SchoolSwitcher from './panels/SchoolSwitcher.jsx'
 import { LogoFull } from './panels/Logo.jsx'
 import Login from './panels/Login.jsx'
 import AcceptInvite from './panels/AcceptInvite.jsx'
@@ -145,6 +147,9 @@ const GUARDIAN_TABS = [
 // for the public routes (/invite/:token, /guardian-invite/:token,
 // /reset-password/:token) plus tab state for everything else is simpler
 // than pulling in react-router.
+// Answers that mean this account's school is closed to it for now (see the backend's _school_gates).
+const SCHOOL_CLOSED = new Set(['school_locked', 'school_not_open'])
+
 function getInviteToken() {
   const match = window.location.pathname.match(/^\/invite\/([^/]+)\/?$/)
   return match ? match[1] : null
@@ -221,9 +226,29 @@ export default function App() {
   // 'staff' | 'guardian' | null (unknown until /api/me/ or /api/guardian-me/ resolves)
   const [identityKind, setIdentityKind] = useState(null)
   // Kept for this browser tab, so a refresh stays on the same page.
-  const [activeTab, setActiveTab] = useRemembered('tab', 'home')
+  // The address bar wins (a bookmark or shared link), then what this tab last showed.
+  const [activeTab, setActiveTab] = useRemembered('tab', 'home', readRoute()?.tab)
   // Extra details for the page being opened, e.g. which student (the dashboard's search).
-  const [navParams, setNavParams] = useState(null)
+  const [navParams, setNavParams] = useState(() => readRoute()?.params || null)
+  // Whether the address bar has been set since the app opened: the first time replaces, later ones add history.
+  const routeShown = useRef(false)
+  // The page actually shown (worked out while rendering: a page this person can't open falls back to another).
+  const shownPage = useRef(null)
+  useEffect(() => {
+    if (!identityKind || !shownPage.current || onTokenLink()) return
+    showRoute(shownPage.current, navParams, !routeShown.current)
+    routeShown.current = true
+  })
+  // Back and forward move between pages without adding history of their own.
+  useEffect(() => {
+    const onPop = () => {
+      const route = readRoute()
+      setActiveTab(route?.tab || 'home')
+      setNavParams(route?.params || null)
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [setActiveTab])
   // The last page used in each section, so a section opens where you left it.
   const [lastPage, setLastPage] = useRemembered('sections', {})
   // Phone: the "More" sheet. Laptop: the quick-links bar on the right (remembered per browser).
@@ -259,17 +284,18 @@ export default function App() {
   // still signed in: say so and offer to try again, rather than asking for the password again.
   const [cantReach, setCantReach] = useState(false)
   const [identityAttempt, setIdentityAttempt] = useState(0)
-  // The school's subscription is overdue past its grace period: only its admins can sign in, to pay.
-  const [schoolLocked, setSchoolLocked] = useState('')
+  // The school is closed to this account: its subscription is overdue past the grace period (only its admins can
+  // sign in, to pay), or it is still being set up (only its admins can sign in, to finish). { code, detail }.
+  const [schoolLocked, setSchoolLocked] = useState(null)
   // Phones: pull down at the top of the page to refresh it.
   const pullRefresh = usePullToRefresh(loggedIn && !!identityKind && !tourOpen)
 
   useEffect(() => {
     if (!loggedIn) return
     setCantReach(false)
-    setSchoolLocked('')
+    setSchoolLocked(null)
     const failed = (err) => {
-      if (err?.data?.code === 'school_locked') { setSchoolLocked(err.data.detail || 'HouseMaster is paused for your school.'); return }
+      if (SCHOOL_CLOSED.has(err?.data?.code)) { setSchoolLocked({ code: err.data.code, detail: err.data.detail }); return }
       // No internet, or the server itself down: say so. Anything else (an
       // expired session) goes back to sign-in.
       if (err?.network || err?.status >= 500) setCantReach(true)
@@ -285,7 +311,7 @@ export default function App() {
         setIdentityKind('staff')
       })
       .catch((err) => {
-        if (err.status === 403 && err.data?.code !== 'school_locked') {
+        if (err.status === 403 && !SCHOOL_CLOSED.has(err.data?.code)) {
           api
             .guardianMe()
             .then((data) => {
@@ -293,7 +319,7 @@ export default function App() {
               setIdentityKind('guardian')
             })
             .catch((gErr) => {
-              if (gErr.status !== 403 || gErr.data?.code === 'school_locked') { failed(gErr); return }
+              if (gErr.status !== 403 || SCHOOL_CLOSED.has(gErr.data?.code)) { failed(gErr); return }
               // Neither staff nor parent: a student's own account (studentaccounts).
               api.student.me()
                 .then((data) => {
@@ -378,6 +404,8 @@ export default function App() {
   function handleLogout() {
     api.logout()
     forget()
+    window.history.replaceState({}, '', '/')
+    routeShown.current = false
     setActiveTab('home')
     setLastPage({})
     setMe(null)
@@ -385,6 +413,20 @@ export default function App() {
     setLoggedIn(false)
     setMoreOpen(false)
     setProfileOpen(false)
+  }
+
+  // Moved to another of this login's schools: start again there, from its front page.
+  function handleSwitched() {
+    forget()
+    window.history.replaceState({}, '', '/')
+    routeShown.current = false
+    setActiveTab('home')
+    setNavParams(null)
+    setLastPage({})
+    setProfileOpen(false)
+    setMe(null)
+    setIdentityKind(null)
+    setIdentityAttempt((n) => n + 1)
   }
 
   function handleInviteAccepted() {
@@ -479,8 +521,14 @@ export default function App() {
         <div className="login-wrap">
           <div className="login-card">
             <LogoFull />
-            <p className="tagline">HouseMaster is paused for your school</p>
-            <p>{schoolLocked}</p>
+            <p className="tagline">
+              {schoolLocked.code === 'school_not_open' ? 'Your school isn’t open yet' : 'HouseMaster is paused for your school'}
+            </p>
+            <p>{schoolLocked.detail || (schoolLocked.code === 'school_not_open'
+              ? 'Your school is still being set up. Please try again once its administrator has finished.'
+              : 'HouseMaster is paused for your school.')}</p>
+            <button type="button" onClick={() => setIdentityAttempt((n) => n + 1)}>Check again</button>
+            <SchoolSwitcher onSwitched={handleSwitched} />
             <button type="button" className="secondary" onClick={handleLogout}>Sign out</button>
           </div>
         </div>
@@ -536,6 +584,7 @@ export default function App() {
         <div className="login-card">
           <h1>HouseMaster</h1>
           <p>{me.school.name} is still being set up. An administrator needs to finish setup before you can start.</p>
+          {me.memberships?.length > 1 && <SchoolSwitcher memberships={me.memberships} onSwitched={handleSwitched} />}
           <button type="button" className="secondary" onClick={handleLogout}>Sign out</button>
         </div>
       </div>
@@ -563,6 +612,7 @@ export default function App() {
     : governor ? GOVERNOR_SECTIONS : STAFF_SECTIONS,
     pageKeys, isAdmin, granted)
   const activeKey = pageKeys.includes(activeTab) ? activeTab : sections[0]?.pages[0] || visibleTabs[0]?.key
+  shownPage.current = activeKey
   const ActivePanel = visibleTabs.find((t) => t.key === activeKey)?.component
   const activeSection = sections.find((s) => s.pages.includes(activeKey)) || null
   const identityLine = identityKind === 'guardian' ? guardianIdentity(me) : identityKind === 'student' ? studentIdentity(me) : personIdentity(me)
@@ -734,6 +784,7 @@ export default function App() {
               {profileOpen && (
                 <div className="icon-popover profile-popover">
                   <p style={{ margin: '0 0 10px', fontSize: 14, fontWeight: 600 }}>{identityLine}</p>
+                  {me?.memberships?.length > 1 && <SchoolSwitcher memberships={me.memberships} onSwitched={handleSwitched} />}
                   <button
                     type="button"
                     className="secondary"
@@ -802,6 +853,7 @@ export default function App() {
                   onCountsChanged={refreshWaitingCount}
                   onNavigate={selectTab}
                   navParams={navParams}
+                  onRoute={setNavParams}
                   onStartTour={() => setTourOpen(true)}
                   settingsPages={settingsPages}
                   onLogout={handleLogout}
